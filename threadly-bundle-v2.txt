@@ -1,0 +1,2153 @@
+﻿
+========================================
+FILE: CODEBASE_CONTEXT.md
+========================================
+
+# CODEBASE_CONTEXT.md
+
+Repository guide for the `threadly/` application. This document describes the source currently present in the repository; generated/vendor directories, lockfiles, binaries, media, and `.env.local` are intentionally omitted. **No environment values are included.**
+
+## 1. Project Overview & Tech Stack
+
+**Purpose:** Threadly is a single-page support inbox for WhatsApp Business conversations. Agents sign in, filter/search customer threads, inspect paginated message history, mark conversations read, and send free-form replies while the 24-hour customer service window is open. Meta webhooks bring inbound messages and delivery receipts into the database, with server-side Socket.IO broadcasts intended to keep agent dashboards current.
+
+**Tech Stack** (versions are package.json ranges, not lockfile-resolved versions):
+
+| Area | Implementation |
+| --- | --- |
+| Frontend | Next.js `^14.2.35` App Router, React/React DOM `^18.3.1`, TypeScript `^5`, Tailwind CSS `^3.4.1` |
+| Backend/API | Next.js Node.js route handlers; standalone Node HTTP + Socket.IO process |
+| Database/ORM | MongoDB via Mongoose `^9.12.0`; collections/models `Conversation` and `Message` |
+| Realtime | Socket.IO server/client `^4.8.4`; API-to-socket internal HTTP relay. Browser integration files are currently empty and UI freshness is provided by polling. |
+| External APIs/Webhooks | Meta WhatsApp Cloud API (Graph version configurable; code fallback `v25.0`); Meta webhook verification and HMAC-SHA256 request signatures |
+| Auth | Hard-coded demo agent records; `jose ^6.2.15` HS256 JWT session cookie (8h) and separate 60-second socket token |
+| Validation/errors | `zod ^4.6.7` is installed but current route validation is hand-written; shared `AppError` types define API failures |
+| Build/runtime | Node.js, npm scripts, Next.js, `tsx ^4.23.15`, TypeScript, `concurrently ^10.0.7`; Vitest `^5.1.0`, ESLint 8 |
+
+### Environment Variables
+
+The `.env.example` contains the first group below. Names not listed there but read by the simulator are marked optional/simulator-specific. Purposes are inferred from call sites and example comments. `.env.local` exists locally but was not read.
+
+| Variable | Read in | Purpose / what breaks if missing |
+| --- | --- | --- |
+| `MONGODB_URI` | `src/server/db.ts:connectDB` | Required on first DB access; API data routes and webhook ingestion fail to connect without it. |
+| `JWT_SECRET` | `src/server/auth.ts:getJwtSecret`; `socket-server/index.ts` | Required, at least 16 characters. Session and socket token signing/verification fail; socket server exits during startup if invalid. Must match in both processes. |
+| `WHATSAPP_MOCK` | `src/server/whatsapp.ts:isMockMode` | Exact string `true` enables simulated sends. Otherwise live API mode is used and needs the phone ID and access token. |
+| `WHATSAPP_PHONE_NUMBER_ID` | `src/server/whatsapp.ts:sendWhatsAppMessage`; send route; simulator | Required for live send URL; send route uses it for message `from` with fallback `business`; simulator uses a dummy fallback. |
+| `WHATSAPP_ACCESS_TOKEN` | `src/server/whatsapp.ts:sendWhatsAppMessage` | Required only in live mode; without it outbound Cloud API calls fail with a config error. |
+| `WHATSAPP_GRAPH_VERSION` | `src/server/whatsapp.ts:sendWhatsAppMessage` | Optional; live API uses code fallback `v25.0`. |
+| `WHATSAPP_VERIFY_TOKEN` | `src/app/api/webhook/whatsapp/route.ts:GET` | Required to complete Meta's webhook subscription handshake; GET returns 500 if absent. |
+| `META_APP_SECRET` | `src/server/verifySignature.ts:verifySignature`; simulator | Required for webhook POST signature verification. Without it, valid webhook requests are rejected (403). |
+| `WHATSAPP_BUSINESS_ACCOUNT_ID` | `scripts/simulate.ts` | Simulator-only payload WABA ID; dummy value used if absent. Not read by runtime app routes. |
+| `TEST_RECIPIENT_PHONE` | No runtime call site found | Present in `.env.example`, but currently unused. |
+| `NEXT_PUBLIC_SOCKET_URL` | No active browser consumer found; `src/lib/socketClient.ts` is empty | Intended browser Socket.IO URL, but changing it currently has no effect. |
+| `SOCKET_PORT` | `socket-server/index.ts` | Optional, default `3001`; invalid value makes socket server exit. |
+| `SOCKET_INTERNAL_URL` | `src/server/realtime.ts:emitRealtime` | URL of standalone socket server. Missing value silently disables event relay (HTTP operation still succeeds). |
+| `SOCKET_INTERNAL_SECRET` | `src/server/realtime.ts:emitRealtime`; `socket-server/index.ts` | Shared secret for internal event relay; missing disables sender; missing/shorter than 16 chars causes socket process exit. Must match. |
+| `SOCKET_CORS_ORIGIN` | `socket-server/index.ts` | Comma-separated allowed browser origins; defaults to `http://localhost:3000`. Incorrect origin prevents browser Socket.IO connection. |
+| `PORT` | No runtime call site found | In template only; Next.js uses its normal CLI port behavior. |
+| `SIMULATOR_BASE_URL` | `scripts/simulate.ts` | Optional simulator target; defaults to `http://localhost:3000`. |
+| `SIMULATOR_AGENT_EMAIL`, `SIMULATOR_AGENT_PASSWORD` | `scripts/simulate.ts` | Optional simulator login overrides; defaults correspond to demo agent credentials. |
+
+## 2. Annotated Folder Structure
+
+```text
+threadly/
+|-- .env.example                           # Environment variable template (names only in this guide)
+|-- .eslintrc.json                         # Next Core Web Vitals and TypeScript lint presets
+|-- .gitignore                              # Excludes local env, generated output and dependencies
+|-- CODEBASE_CONTEXT.md                     # This repository guide
+|-- FOLDER_STRUCTURE.md                     # Older generated tree snapshot; may be stale
+|-- README.md                               # Create-Next-App starter instructions
+|-- next.config.mjs                         # Next config (currently empty options)
+|-- next-env.d.ts                           # Next generated TypeScript declarations
+|-- package.json                            # Scripts and dependency declarations
+|-- postcss.config.mjs                      # Tailwind PostCSS plugin
+|-- tailwind.config.ts                      # Theme colors, fonts, shadows and animations
+|-- tsconfig.json                           # Strict TS config and `@/*` -> `src/*` alias
+|-- vitest.config.ts                        # Node Vitest config and alias
+|-- scripts/                                # Developer utilities
+|   `-- simulate.ts                         # Signed inbound webhook/status event simulator
+|-- socket-server/                          # Separate realtime process
+|   `-- index.ts                            # Authenticated Socket.IO + internal HTTP relay
+`-- src/
+    |-- app/                                # Next App Router pages, styles and API routes
+    |   |-- api/
+    |   |   |-- auth/                       # Agent authentication endpoints
+    |   |   |   |-- login/route.ts
+    |   |   |   |-- logout/route.ts
+    |   |   |   |-- me/route.ts
+    |   |   |   `-- socket-token/route.ts
+    |   |   |-- conversations/route.ts      # Inbox listing
+    |   |   |-- conversations/[id]/
+    |   |   |   |-- messages/route.ts       # Paginated thread history
+    |   |   |   `-- read/route.ts            # Mark thread read
+    |   |   |-- messages/send/route.ts       # Outbound reply
+    |   |   `-- webhook/whatsapp/route.ts    # Meta handshake and webhook receiver
+    |   |-- fonts/                          # Local Geist font binaries (excluded)
+    |   |-- globals.css                     # Tailwind base and global UI styles
+    |   |-- layout.tsx                      # Root document, fonts and metadata
+    |   `-- page.tsx                        # Auth bootstrap and inbox dashboard
+    |-- components/                         # React interface components
+    |   |-- ChatThread.tsx                  # Message history and paging
+    |   |-- Composer.tsx                    # Outbound text composer
+    |   |-- ConversationList.tsx             # Inbox list, filters and search
+    |   |-- LoginForm.tsx                   # Agent login form
+    |   `-- MessageBubble.tsx               # Message rendering and delivery status
+    |-- lib/                                # Browser API, formatting and realtime helpers
+    |   |-- apiClient.ts                    # Typed same-origin API client
+    |   |-- format.ts                       # Display and date formatting helpers
+    |   |-- socketClient.ts                 # Empty realtime client stub
+    |   `-- useRealtime.ts                   # Empty realtime hook stub
+    |-- server/                             # Server-side auth, persistence and integrations
+    |   |-- models/                         # Mongoose persistence schemas
+    |   |   |-- Conversation.ts
+    |   |   `-- Message.ts
+    |   |-- auth.ts                         # Demo auth and JWT tokens
+    |   |-- db.ts                           # Cached Mongo connection
+    |   |-- dto.ts                          # DB-to-client mapping
+    |   |-- errors.ts                       # Typed application errors
+    |   |-- ingest.ts                       # Webhook persistence and event generation
+    |   |-- parseWebhook.test.ts             # Misnamed duplicate parser implementation
+    |   |-- parseWebhook.ts                  # Meta payload normalization
+    |   |-- realtime.ts                     # Internal socket-server HTTP relay
+    |   |-- verifySignature.test.ts          # HMAC signature tests
+    |   |-- verifySignature.ts               # Raw-body HMAC verification
+    |   |-- whatsapp.ts                     # Mock/live Cloud API send
+    |   `-- window.ts                       # 24-hour service-window rules
+    `-- types/                              # Shared contracts and declarations
+        |-- api.ts                          # API DTOs and response contracts
+        |-- css.d.ts                        # CSS typing declaration
+        |-- realtime.ts                     # Socket event/payload contracts
+        `-- whatsapp.ts                     # Meta webhook payload types
+```
+
+## 3. Complete File Inventory
+
+### Entrypoints, configuration and scripts
+
+- **`package.json`**: Defines `dev`, `build`, `start`, `lint`, `test`, `test:watch`, `socket`, and `dev:all`; runtime dependencies are Next, React, Mongoose, jose, Socket.IO, and zod. Consumed by npm/Next/toolchain.
+- **`next.config.mjs`**: Next config with no custom options. Read by Next CLI.
+- **`next-env.d.ts`**: Generated Next type references; do not hand-edit. Included by TS.
+- **`tsconfig.json`**: Strict, no-emit TypeScript config and `@/*` alias. Applies to all TS source.
+- **`tailwind.config.ts`**: Adds Threadly palette, Geist families, shadows, rounded corner and animation utilities. Used by `globals.css` and components via Tailwind.
+- **`postcss.config.mjs`**: Enables Tailwind in CSS build. Consumed by Next/PostCSS.
+- **`.eslintrc.json`**: Extends Next Core Web Vitals and Next TypeScript rules.
+- **`vitest.config.ts`**: Node test environment, `src/**/*.test.ts` include, alias mapping and mock cleanup. Used by `npm test`.
+- **`.gitignore`**: Ignores dependencies, Next/build output, coverage, local env, TypeScript build info and logs.
+- **`.env.example`**: Documents WhatsApp, Mongo, Socket.IO and auth variable names and intent; no runtime consumer.
+- **`README.md`**: Still generic create-next-app instructions, not a deployment or product-specific guide.
+- **`FOLDER_STRUCTURE.md`**: Older tree snapshot; omits current socket server, realtime and some routes/files, so use this document/tree instead.
+- **`scripts/simulate.ts`**: CLI simulation harness; `loadEnvFile`, payload builders, `AgentSession`, argument parsing and main routine sign and POST fake inbound/status webhooks and poll APIs. Uses webhook signature helper logic, WhatsApp/API types; talks to running Next server. Simulator env names are noted above.
+- **`socket-server/index.ts`**: Standalone Socket.IO server. Exposes `GET /health`, protected `POST /internal/emit`; verifies short-lived HS256 socket token, joins authenticated sockets to room `agents`, allows only `message:new`, `message:status`, `conversation:updated`. Depends on `@next/env` and Socket.IO; matches audience/event names from `src/server/auth.ts` and `src/types/realtime.ts`; receives HTTP events from `src/server/realtime.ts` and emits to browser clients.
+
+### App shell, page and UI
+
+- **`src/app/layout.tsx`**: `RootLayout`, metadata and viewport; loads local Geist font assets and `globals.css`. Wraps `src/app/page.tsx`.
+- **`src/app/globals.css`**: Tailwind base/components plus focus, wallpaper, scrollbar, gradient and animation styling. Used across all UI.
+- **`src/app/page.tsx`**: `HomePage` authenticates on boot (`getCurrentAgent`) then shows login or `Dashboard`; dashboard polls inbox every 4s, debounces search 300ms, filters, selects conversations, clears unread state, and composes `ConversationList`, `ChatThread`, `Composer`. Uses API client, formatting helpers and all top-level UI components.
+- **`src/components/LoginForm.tsx`**: `LoginForm`, exported `LogoMark`; handles credentials, demo hint and submission via `login`. Demo credentials are hard-coded in this component and separately in `src/server/auth.ts`; coordinate changes.
+- **`src/components/ConversationList.tsx`**: `ConversationList`, exported `Avatar`, `InboxFilter`; renders filter/search/list/loading/empty states and conversation rows. Receives data and selection handlers from `page.tsx`; uses `src/lib/format.ts`.
+- **`src/components/ChatThread.tsx`**: `ChatThread` plus message merge/order/group helpers; loads newest messages and older cursor pages, polls message history every 3s, handles read marking and scroll/new-message indicators. Composes `MessageBubble`, `Avatar`; uses `apiClient` and formatters; parent supplies `Composer` footer.
+- **`src/components/MessageBubble.tsx`**: `MessageBubble`, delivery status ticks and image placeholder; renders text/template/image representation, status and known Meta error hints. Consumes `MessageDTO` and formatting helpers.
+- **`src/components/Composer.tsx`**: `Composer`; textarea, quick replies, length counter and 24h window gating; calls `sendMessage`, notifies parent, reports unauthorized/window errors. Depends on API client, formatting and conversation DTO.
+
+### Browser libraries and shared contracts
+
+- **`src/lib/apiClient.ts`**: `request`, `ApiClientError`, auth/list/history/read/send wrappers. Sends same-origin credentialed no-store requests, validates `{ok,data|error}` response shape. Used by page, login, thread and composer; routes are under `/api`.
+- **`src/lib/format.ts`**: `cn`, date/day/list/window/unread formatting, phone/name/initials/avatar helpers, `truncate`. Used by conversation and message components.
+- **`src/lib/socketClient.ts`**: Contains only `export {}`; no client Socket.IO setup yet. Not imported by active UI.
+- **`src/lib/useRealtime.ts`**: Contains only `export {}`; no hook/event subscription yet. Not imported by active UI.
+- **`src/types/api.ts`**: Shared `ConversationDTO`, `MessageDTO`, `AgentDTO`, status unions, success/failure envelope, page cursor and send request contracts. Used by API, server DTO and frontend.
+- **`src/types/realtime.ts`**: `REALTIME_EVENTS`, payload/envelope unions and socket-token response. Used by API emitters and socket-server event allowlist (keep strings synchronized).
+- **`src/types/whatsapp.ts`**: Meta Graph webhook structures and statuses/messages/errors. Used by webhook parser and simulator.
+- **`src/types/css.d.ts`**: CSS module/type declaration support; consumed by TypeScript tooling.
+
+### API routes
+
+- **`src/app/api/auth/login/route.ts`**: `POST /api/auth/login`; validates email/password, authenticates demo record, issues JWT cookie. Uses `server/auth`, `server/errors`, API types; called by `lib/apiClient.login`.
+- **`src/app/api/auth/logout/route.ts`**: `POST /api/auth/logout`; expires `threadly_session`. Called by `lib/apiClient.logout`.
+- **`src/app/api/auth/me/route.ts`**: `GET /api/auth/me`; requires cookie and returns agent DTO. Called at page bootstrap.
+- **`src/app/api/auth/socket-token/route.ts`**: `GET /api/auth/socket-token`; requires session and returns a 60-second audience-bound token. Present for browser socket auth but currently no active browser consumer.
+- **`src/app/api/conversations/route.ts`**: `GET /api/conversations`; requires agent; filters by status, assignment, unread, escaped search; sorts recent/unread/oldest, limits up to 200, returns DTOs. Called by `page.tsx` polling.
+- **`src/app/api/conversations/[id]/messages/route.ts`**: `GET /api/conversations/:id/messages`; validates ObjectId/cursor, returns newest-first page (default 30, max 100), cursor encodes timestamp + ObjectId. Called by `ChatThread`.
+- **`src/app/api/conversations/[id]/read/route.ts`**: `POST /api/conversations/:id/read`; sets unread count to zero and emits `conversation:updated`. Called by page/thread.
+- **`src/app/api/messages/send/route.ts`**: `POST /api/messages/send`; validates session/body/window, creates pending record before provider request, updates sent/failed state and inbox preview, emits `message:new`. Called by `Composer`.
+- **`src/app/api/webhook/whatsapp/route.ts`**: `GET /api/webhook/whatsapp` verifies Meta challenge; `POST` reads raw text, validates `X-Hub-Signature-256`, parses JSON and calls ingestion. Uses `verifySignature`, `ingestWebhookPayload`; configured at Meta.
+
+### Server services, models and tests
+
+- **`src/server/auth.ts`**: Demo agent store, constant-time credential comparisons, session cookie settings, `createSessionToken`, `createSocketToken`, `verifySessionToken`, `getAgentFromRequest`, `requireAgent`. Uses jose and errors; all protected API routes rely on `requireAgent`; socket server mirrors socket token validation.
+- **`src/server/db.ts`**: Cached `connectDB()` via `MONGODB_URI` and global Mongoose promise/connection cache. Used by all DB routes and ingestion.
+- **`src/server/models/Conversation.ts`**: Mongoose `Conversation` schema/model: unique `waId`, name/phone, last-message preview/date, unread count, status (`open|resolved|pending`), assignment and 24h expiry; indexes inbox ordering and assignment.
+- **`src/server/models/Message.ts`**: Mongoose `Message` schema/model: unique `waMessageId`, `conversationId`, endpoints, type/body/direction/status/error/timestamp; compound history index. Used by ingestion and message APIs.
+- **`src/server/dto.ts`**: `toConversationDTO(s)`, `toMessageDTO(s)` whitelist internal Mongo records into client-safe ISO-string DTOs; used by APIs and realtime envelopes.
+- **`src/server/errors.ts`**: `AppError`, `UnauthorizedError`, `NotFoundError`, `ValidationError`, `MetaApiError`, `isAppError`; used by routes and WhatsApp provider.
+- **`src/server/window.ts`**: 24h constants and expiry/window predicates. Inbound ingestion updates expiry; send route and DTO/composer use window state.
+- **`src/server/whatsapp.ts`**: `isMockMode`, `sendWhatsAppMessage`; mock mode returns generated wamid, live mode POSTs Graph API with 15s timeout and normalizes Meta errors. Called by send route.
+- **`src/server/verifySignature.ts`**: `computeSignature`, `verifySignature`; timing-safe HMAC-SHA256 over exact raw body. Used by webhook route and simulator.
+- **`src/server/parseWebhook.ts`**: `parseWebhook`; maps Meta `entry[].changes[].value.messages/statuses` into normalized events, translates unsupported media to textual placeholders and skips reactions/invalid data. Used by ingestion.
+- **`src/server/ingest.ts`**: `ingestIncomingMessage`, `ingestStatusUpdate`, `ingestWebhookPayload`; performs idempotent insert and conversation upsert, unread/preview/window maintenance, monotonic status transitions and realtime envelope emission.
+- **`src/server/realtime.ts`**: `emitRealtime`; sends internal-secret-protected POST to socket server with 1.5s timeout; returns false instead of failing parent request when relay unavailable.
+- **`src/server/parseWebhook.test.ts`**: File name suggests parser tests, but contents duplicate the parser implementation and contain no Vitest `describe`/`it` suite; likely stale/incorrect test file. Actual parser source is `parseWebhook.ts`.
+- **`src/server/verifySignature.test.ts`**: Vitest coverage for HMAC vectors, raw string/Buffer, malformed/missing signatures, tampering and env fallback. Imports `verifySignature.ts`.
+
+## 4. System Architecture & End-to-End Data Flows
+
+### High-Level Architecture
+
+```text
+┌─────────────────────────────┐         same-origin HTTP          ┌─────────────────────────┐
+│ Browser: Next/React inbox   │ ─────────────────────────────────> │ Next.js App Router       │
+│ page, list, thread, composer│ <───────────────────────────────── │ API handlers + services │
+└─────────────┬───────────────┘       JSON DTO responses           └──────┬──────────┬─────┘
+              │ Socket.IO connection (token endpoint exists;                  │          │
+              │ active browser client is not implemented)                     │          │
+              v                                                                 │          v
+┌─────────────────────────────┐  POST /internal/emit        ┌────────────────┐  ┌──────────────────┐
+│ Socket.IO server            │ <─────────────────────────── │ realtime.ts    │  │ MongoDB          │
+│ room "agents"               │                              └────────────────┘  │ Conversation +   │
+└─────────────────────────────┘                                                  │ Message models   │
+              │ broadcasts allowed event                                          └──────────────────┘
+              └──────────────────────────> connected browser clients
+
+ Meta WhatsApp Cloud API ──webhook POST──> /api/webhook/whatsapp ──> signature/parser/ingest ──> MongoDB
+          ^                                                                             │
+          └──────────── outbound send via whatsapp.ts <──── /api/messages/send          └──> realtime relay
+```
+
+### Core Request & Event Lifecycles
+
+1. **Agent login/session:** `LoginForm.handleSubmit` → `lib/apiClient.login` → `POST /api/auth/login` → `server/auth.authenticateAgent` checks the in-memory demo list → `createSessionToken` signs an 8-hour HS256 JWT → route sets HttpOnly, SameSite=Lax `threadly_session` cookie. On reload `HomePage.bootstrap` → `getCurrentAgent` → `GET /api/auth/me` → `requireAgent` parses/verifies cookie. Logout clears the cookie. This is not database-backed identity management.
+
+2. **Inbound WhatsApp message:** Meta `POST /api/webhook/whatsapp` → route reads exact request bytes as text → `verifySignature` checks `X-Hub-Signature-256` using `META_APP_SECRET` → JSON parse → `ingestWebhookPayload` → `parseWebhook` normalizes message event → `ingestIncomingMessage` connects DB, upserts `Conversation` keyed by `waId`, inserts unique `Message.waMessageId`, increments unread, advances last activity/window, updates preview and reopens resolved thread → emits `message:new` via `emitRealtime` → socket server validates internal secret and broadcasts to `agents`. Duplicate IDs are ignored idempotently. UI presently discovers changes through its 4s/3s polling because client socket files are empty.
+
+3. **Outbound reply:** `Composer` submit → `lib/apiClient.sendMessage` → `POST /api/messages/send` → `requireAgent`, validate conversation/text and `windowExpiresAt` → insert pending `Message` with placeholder unique wamid → `sendWhatsAppMessage` in mock or live Graph API mode → replace wamid and mark sent; on provider error mark failed and persist error details → update conversation preview → emit `message:new` → return message DTO. Later Meta status webhook passes through parser into `ingestStatusUpdate`; allowed transitions advance pending/sent → delivered/read/failed without regressing late receipts, then `message:status` is emitted.
+
+4. **Inbox and thread read:** Dashboard calls `listConversations` → `GET /api/conversations` validates session, turns query params into Mongo filter/sort and returns DTO list. Selecting an unread conversation optimistically zeroes UI count and invokes `POST /api/conversations/:id/read` → atomic set to zero → `conversation:updated` relay. Thread loads newest `GET /api/conversations/:id/messages`, reverses for display, requests older pages with opaque timestamp/id cursor, merges by message ID and polls every 3s. On incoming messages, visible thread marks conversation read; hidden tab defers until visible.
+
+5. **Socket authentication and relay:** A signed-in browser can call `GET /api/auth/socket-token` → `createSocketToken` signs an audience `threadly-socket` token valid 60s → Socket.IO middleware in `socket-server/index.ts` verifies HS256 signature/expiry/audience and joins `agents`. Server API calls `emitRealtime` → POST `/internal/emit` with `x-internal-secret` → allowlisted event emitted to room. This is backend-ready but frontend connection/subscriptions are not implemented (`src/lib/socketClient.ts` and `useRealtime.ts` are empty).
+
+## 5. Modification Playbook (Where to Edit for Common Tasks)
+
+| Change / Feature Goal | Primary Files to Modify | Side Effects / Coupled Files to Check |
+| :--- | :--- | :--- |
+| Add a new authenticated API endpoint | `src/app/api/<path>/route.ts` | `src/server/auth.ts`, `src/server/errors.ts`, `src/types/api.ts`, `src/lib/apiClient.ts`, UI caller |
+| Change conversation/message fields | `src/server/models/Conversation.ts`, `src/server/models/Message.ts` | `src/server/ingest.ts`, routes, `src/server/dto.ts`, `src/types/api.ts`, all UI consumers; indexes and existing Mongo data |
+| Change Meta webhook payload mapping | `src/server/parseWebhook.ts`, `src/types/whatsapp.ts` | `src/server/ingest.ts`, `src/server/verifySignature.ts`, `src/app/api/webhook/whatsapp/route.ts`, `scripts/simulate.ts`, tests |
+| Change webhook verification/security | `src/app/api/webhook/whatsapp/route.ts`, `src/server/verifySignature.ts` | Raw body must be signed before JSON parsing; Meta secret and simulator signature behavior |
+| Modify outbound message behavior | `src/app/api/messages/send/route.ts`, `src/server/whatsapp.ts` | `src/server/window.ts`, message statuses/schema, webhook status ingestion, `Composer`, `MessageBubble`, mock/live env settings |
+| Add/change API response field | `src/types/api.ts`, `src/server/dto.ts` | Matching route, realtime payload and components; maintain DTO whitelist |
+| Add realtime event | `src/types/realtime.ts`, emitting route/service | `socket-server/index.ts` `ALLOWED_EVENTS`, payload types and browser client subscription (currently absent) |
+| Implement live browser updates | `src/lib/socketClient.ts`, `src/lib/useRealtime.ts`, `src/app/page.tsx`, `src/components/ChatThread.tsx` | `GET /api/auth/socket-token`, `NEXT_PUBLIC_SOCKET_URL`, `src/types/realtime.ts`; retain polling fallback if desired |
+| Change login/user model | `src/server/auth.ts`, `src/components/LoginForm.tsx` | `/api/auth/login`, session claims/cookie, `AgentDTO`, socket-token path; remove duplicate hard-coded demo credential definitions |
+| Change inbox filtering/sorting | `src/components/ConversationList.tsx`, `src/app/page.tsx` | `src/lib/apiClient.ts`, `src/app/api/conversations/route.ts`, Mongo indexes in Conversation model |
+| Change message history pagination | `src/components/ChatThread.tsx`, `src/lib/apiClient.ts` | `src/app/api/conversations/[id]/messages/route.ts`, cursor ordering/index in `Message.ts` |
+| Change visual system/layout | `src/app/globals.css`, `tailwind.config.ts`, relevant component | `src/app/layout.tsx` font wiring and shared utility use |
+| Extend simulator | `scripts/simulate.ts` | Webhook contract/types, `META_APP_SECRET`, demo credentials and API paths |
+
+## 6. Known Risks, Technical Debt & Guardrails
+
+- **Two processes are required for realtime relay:** `npm run dev:all` starts Next and Socket.IO; `npm run dev` starts only the web app. API calls deliberately tolerate a missing/down socket process, so a successful API response does not prove realtime delivery.
+- **Realtime client is unfinished:** socket token API and server relay exist, but `src/lib/socketClient.ts` and `src/lib/useRealtime.ts` contain only `export {}` and are not wired to the dashboard. Polling is the actual UI freshness mechanism.
+- **Raw webhook bytes matter:** never parse/re-serialize before HMAC verification; signature is over exact request body. A missing `META_APP_SECRET` rejects all posts. Webhook GET verification uses a distinct `WHATSAPP_VERIFY_TOKEN`.
+- **Session and socket token audience must stay distinct:** session tokens have no audience and are rejected if they contain one; socket tokens must use `threadly-socket`, match JWT secret and short TTL expected by standalone server.
+- **Socket event names and room are duplicated across boundaries:** keep `REALTIME_EVENTS` in `src/types/realtime.ts` aligned with `ALLOWED_EVENTS` and `AGENTS_ROOM = "agents"` in `socket-server/index.ts`; internal relay secret must match.
+- **Demo authentication is not production identity:** credentials/passwords and agent rows are hard-coded in `src/server/auth.ts`, with a duplicate demo hint in `LoginForm.tsx`. There is no user DB, role system, or agent authorization granularity.
+- **Mongo idempotency depends on unique indexes:** Conversation `waId` and Message `waMessageId` uniqueness underpin concurrent upsert handling and webhook retries. Pending outbound placeholder is replaced with provider wamid; preserve uniqueness behavior and failure handling.
+- **Status order is deliberately monotonic:** `ingest.ts` only permits forward transitions; `failed` is effectively terminal. Altering status semantics can produce stale/out-of-order receipt regressions.
+- **24-hour free-form window is enforced server-side:** expiry is based on last inbound timestamp; equality at expiry is closed. Current UI describes template support but send route only implements text/free-form messages and returns `WINDOW_CLOSED`; template sending is not implemented.
+- **Media is represented, not retrieved:** parser maps image to an image type and caption/placeholder, while `MessageBubble` displays a generic Photo tile. Meta media download/storage is absent; other media types become textual placeholders.
+- **Read state is currently per conversation, globally shared:** marking read sets one conversation `unreadCount` to zero, with no per-agent read cursor. A user's mark-read affects all agents.
+- **Database DTOs are explicit allowlists:** update `src/server/dto.ts` when exposing new schema fields; do not spread raw Mongoose documents into API payloads.
+- **Polling and cursor assumptions:** inbox poll interval 4s; thread history 3s; history is timestamp/ObjectId descending and cursor base64url of `<timestampMs>:<id>`. Preserve tie-breaking semantics and reverse newest-first API pages for display.
+- **Environment template contains dead/unused knobs:** `PORT`, `TEST_RECIPIENT_PHONE`, `NEXT_PUBLIC_SOCKET_URL`, and `WHATSAPP_BUSINESS_ACCOUNT_ID` (runtime; simulator does use WABA ID) do not all affect the live UI. Verify call sites before treating a template variable as operational.
+- **Test coverage gap:** `verifySignature.test.ts` has actual Vitest tests; `parseWebhook.test.ts` currently duplicates parser source without test cases, so parser behavior has no effective test suite in this repository despite the filename.
+- **Dependencies/config drift:** zod is installed but unused for request validation; `README.md` is starter boilerplate and `FOLDER_STRUCTURE.md` is stale. Update docs/config alongside feature or operational changes.
+
+
+========================================
+FILE: src/server/whatsapp.ts
+========================================
+
+import { AppError, MetaApiError, ValidationError } from "@/server/errors";
+
+const REQUEST_TIMEOUT_MS = 15_000;
+/** WhatsApp Cloud API limit for a text message body. */
+const MAX_TEXT_LENGTH = 4096;
+const DEFAULT_GRAPH_VERSION = "v25.0";
+
+export interface SendWhatsAppResult {
+  /** WhatsApp message ID (wamid.…) - `wamid.mock_<timestamp>` in mock mode. */
+  waMessageId: string;
+  /** True when no request was sent to Meta. */
+  mock: boolean;
+}
+
+interface GraphSendResponse {
+  messaging_product?: string;
+  contacts?: Array<{ input?: string; wa_id?: string }>;
+  messages?: Array<{ id?: string }>;
+}
+
+interface GraphErrorResponse {
+  error?: {
+    message?: string;
+    type?: string;
+    code?: number;
+    error_subcode?: number;
+    fbtrace_id?: string;
+    error_data?: { details?: string };
+  };
+}
+
+/** Mock mode is on only when WHATSAPP_MOCK is exactly "true". */
+export function isMockMode(): boolean {
+  return process.env.WHATSAPP_MOCK === "true";
+}
+
+function requireEnv(name: string): string {
+  const value = process.env[name];
+  if (!value) {
+    throw new AppError(`${name} is not configured. Set it in .env.local or enable WHATSAPP_MOCK=true.`, 500, "CONFIG_ERROR");
+  }
+  return value;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Sends a free-form text message to a customer.
+ *
+ * - WHATSAPP_MOCK=true  -> logs the payload and returns `wamid.mock_<Date.now()>` immediately.
+ * - WHATSAPP_MOCK=false -> POST https://graph.facebook.com/{version}/{phone-number-id}/messages (Bearer auth).
+ *
+ * The 24h window check is the caller's responsibility (see POST /api/messages/send).
+ */
+export async function sendWhatsAppMessage(to: string, text: string): Promise<SendWhatsAppResult> {
+  const recipient = to.replace(/\D/g, "");
+  if (!recipient) {
+    throw new ValidationError("Recipient phone number is required");
+  }
+  if (typeof text !== "string" || text.trim() === "") {
+    throw new ValidationError("Message text is required");
+  }
+  if (text.length > MAX_TEXT_LENGTH) {
+    throw new ValidationError(`Message text must be at most ${MAX_TEXT_LENGTH} characters`);
+  }
+
+  const payload = {
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    to: recipient,
+    type: "text",
+    text: { preview_url: false, body: text },
+  };
+
+  if (isMockMode()) {
+    console.info("[whatsapp:mock] outbound message", JSON.stringify(payload));
+    return { waMessageId: `wamid.mock_${Date.now()}`, mock: true };
+  }
+
+  const phoneNumberId = requireEnv("WHATSAPP_PHONE_NUMBER_ID");
+  const accessToken = requireEnv("WHATSAPP_ACCESS_TOKEN");
+  const graphVersion = process.env.WHATSAPP_GRAPH_VERSION || DEFAULT_GRAPH_VERSION;
+  const url = `https://graph.facebook.com/${graphVersion}/${phoneNumberId}/messages`;
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "unknown error";
+    throw new MetaApiError(`Could not reach the WhatsApp Cloud API: ${reason}`);
+  }
+
+  const body: unknown = await response.json().catch(() => null);
+
+  if (!response.ok) {
+    const graphError = isRecord(body) ? (body as GraphErrorResponse).error : undefined;
+    throw new MetaApiError(
+      graphError?.message ?? graphError?.error_data?.details ?? `WhatsApp Cloud API returned HTTP ${response.status}`,
+      {
+        httpStatus: response.status,
+        metaCode: graphError?.code,
+        metaSubcode: graphError?.error_subcode,
+        fbtraceId: graphError?.fbtrace_id,
+      }
+    );
+  }
+
+  const waMessageId = isRecord(body) ? (body as GraphSendResponse).messages?.[0]?.id : undefined;
+  if (!waMessageId) {
+    throw new MetaApiError("WhatsApp Cloud API response did not include a message ID", {
+      httpStatus: response.status,
+    });
+  }
+
+  return { waMessageId, mock: false };
+}
+
+========================================
+FILE: src/app/api/messages/send/route.ts
+========================================
+
+import { Types } from "mongoose";
+import { NextRequest, NextResponse } from "next/server";
+import type { ApiResponse, MessageDTO, SendMessageRequest } from "@/types/api";
+import { REALTIME_EVENTS } from "@/types/realtime";
+import { requireAgent } from "@/server/auth";
+import { connectDB } from "@/server/db";
+import { toConversationDTO, toMessageDTO } from "@/server/dto";
+import { AppError, isAppError, MetaApiError, NotFoundError, ValidationError } from "@/server/errors";
+import type { LeanConversation, LeanMessage } from "@/server/ingest";
+import { Conversation } from "@/server/models/Conversation";
+import { Message } from "@/server/models/Message";
+import { emitRealtime } from "@/server/realtime";
+import { sendWhatsAppMessage } from "@/server/whatsapp";
+import { isWindowOpen } from "@/server/window";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
+const MAX_TEXT_LENGTH = 4096;
+
+function errorResponse(error: unknown): NextResponse<ApiResponse<never>> {
+  if (isAppError(error)) {
+    return NextResponse.json({ ok: false, error: error.toBody() }, { status: error.statusCode });
+  }
+  console.error("[api/messages/send] unexpected error", error);
+  return NextResponse.json(
+    { ok: false, error: { code: "INTERNAL_ERROR", message: "Internal server error" } },
+    { status: 500 }
+  );
+}
+
+function parseBody(value: unknown): SendMessageRequest {
+  if (typeof value !== "object" || value === null) {
+    throw new ValidationError("Request body must be a JSON object");
+  }
+  const { conversationId, text } = value as Record<string, unknown>;
+
+  if (typeof conversationId !== "string" || !OBJECT_ID_PATTERN.test(conversationId)) {
+    throw new ValidationError("conversationId must be a valid conversation id");
+  }
+  if (typeof text !== "string" || text.trim() === "") {
+    throw new ValidationError("text is required");
+  }
+  if (text.length > MAX_TEXT_LENGTH) {
+    throw new ValidationError(`text must be at most ${MAX_TEXT_LENGTH} characters`);
+  }
+  return { conversationId, text: text.trim() };
+}
+
+/**
+ * POST /api/messages/send
+ * 1. Validates the session and body
+ * 2. Enforces Meta's 24h customer service window (free-form replies only)
+ * 3. Saves the outbound message as `pending` BEFORE calling Meta, so a failure is still recorded
+ * 4. Sends via `sendWhatsAppMessage` (mock or live), then stores the real wamid and marks it `sent`
+ * 5. Broadcasts the message over Socket.IO so every open dashboard updates instantly
+ * Delivery receipts (`delivered`, `read`, `failed`) arrive later through the webhook.
+ */
+export async function POST(request: NextRequest): Promise<NextResponse> {
+  try {
+    await requireAgent(request);
+
+    const rawBody: unknown = await request.json().catch(() => null);
+    const { conversationId, text } = parseBody(rawBody);
+
+    await connectDB();
+
+    const conversation = await Conversation.findById(conversationId).lean<LeanConversation>();
+    if (!conversation) {
+      throw new NotFoundError("Conversation not found");
+    }
+
+    if (!isWindowOpen(conversation.windowExpiresAt ?? null)) {
+      throw new AppError(
+        "The 24-hour customer service window has closed. Only an approved template message can be sent now.",
+        422,
+        "WINDOW_CLOSED"
+      );
+    }
+
+    const outbound = await Message.create({
+      // Placeholder keeps the unique index satisfied until Meta (or the mock) returns the real wamid.
+      waMessageId: `pending_${new Types.ObjectId().toHexString()}`,
+      conversationId: conversation._id,
+      from: process.env.WHATSAPP_PHONE_NUMBER_ID || "business",
+      to: conversation.waId,
+      type: "text",
+      body: text,
+      direction: "outbound",
+      status: "pending",
+      errorCode: null,
+      errorMessage: null,
+      timestamp: new Date(),
+    });
+
+    let sent: LeanMessage | null;
+    try {
+      const result = await sendWhatsAppMessage(conversation.waId, text);
+      sent = await Message.findByIdAndUpdate(
+        outbound._id,
+        { $set: { waMessageId: result.waMessageId, status: "sent" } },
+        { returnDocument: "after" }
+      ).lean<LeanMessage>();
+    } catch (error) {
+      const failed = await Message.findByIdAndUpdate(
+        outbound._id,
+        {
+          $set: {
+            status: "failed",
+            errorCode: error instanceof MetaApiError ? error.metaCode ?? null : null,
+            errorMessage: error instanceof Error ? error.message : "Failed to send message",
+          },
+        },
+        { returnDocument: "after" }
+      ).lean<LeanMessage>();
+
+      // Other open dashboards should see the failed bubble right away too.
+      if (failed) {
+        await emitRealtime({
+          event: REALTIME_EVENTS.messageNew,
+          payload: {
+            conversationId: String(conversation._id),
+            message: toMessageDTO(failed),
+            conversation: toConversationDTO(conversation),
+          },
+        });
+      }
+      throw error;
+    }
+
+    const message = sent ?? (outbound.toObject() as LeanMessage);
+
+    // Same rule as inbound ingestion: only the newest message owns the inbox preview.
+    await Conversation.updateOne({ _id: conversation._id }, { $max: { lastMessageAt: message.timestamp } });
+    await Conversation.updateOne(
+      { _id: conversation._id, lastMessageAt: message.timestamp },
+      { $set: { lastMessageText: text } }
+    );
+
+    const updatedConversation = await Conversation.findById(conversation._id).lean<LeanConversation>();
+
+    await emitRealtime({
+      event: REALTIME_EVENTS.messageNew,
+      payload: {
+        conversationId: String(conversation._id),
+        message: toMessageDTO(message),
+        conversation: toConversationDTO(updatedConversation ?? conversation),
+      },
+    });
+
+    const body: ApiResponse<MessageDTO> = { ok: true, data: toMessageDTO(message) };
+    return NextResponse.json(body, { status: 201 });
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
+
+========================================
+FILE: src/server/errors.ts
+========================================
+
+import type { ApiErrorBody } from "@/types/api";
+
+/**
+ * Base class for all expected, application-level errors.
+ * API routes catch these and convert them to a consistent JSON response.
+ */
+export class AppError extends Error {
+  public readonly statusCode: number;
+  public readonly code: string;
+  public readonly details?: unknown;
+
+  constructor(
+    message: string,
+    statusCode: number = 500,
+    code: string = "INTERNAL_ERROR",
+    details?: unknown
+  ) {
+    super(message);
+    // Keep `instanceof` working when compiled to older targets.
+    Object.setPrototypeOf(this, new.target.prototype);
+    this.name = new.target.name;
+    this.statusCode = statusCode;
+    this.code = code;
+    this.details = details;
+    if (typeof Error.captureStackTrace === "function") {
+      Error.captureStackTrace(this, new.target);
+    }
+  }
+
+  /** Client-safe representation matching the `ApiFailure.error` contract. */
+  toBody(): ApiErrorBody {
+    return {
+      code: this.code,
+      message: this.message,
+      ...(this.details !== undefined ? { details: this.details } : {}),
+    };
+  }
+}
+
+/** 401 - missing, invalid, or expired agent session. */
+export class UnauthorizedError extends AppError {
+  constructor(message: string = "Authentication required") {
+    super(message, 401, "UNAUTHORIZED");
+  }
+}
+
+/** 404 - the requested resource does not exist. */
+export class NotFoundError extends AppError {
+  constructor(message: string = "Resource not found") {
+    super(message, 404, "NOT_FOUND");
+  }
+}
+
+/** 400 - request body, params, or business rules failed validation. */
+export class ValidationError extends AppError {
+  constructor(message: string = "Invalid request", details?: unknown) {
+    super(message, 400, "VALIDATION_ERROR", details);
+  }
+}
+
+export interface MetaApiErrorOptions {
+  /** HTTP status returned by Meta's Graph API, if any. */
+  httpStatus?: number;
+  /** Meta error code, e.g. 131031 (account locked / business verification) or 131047 (re-engagement window). */
+  metaCode?: number;
+  metaSubcode?: number;
+  /** Meta's fbtrace_id, useful when contacting Meta support. */
+  fbtraceId?: string;
+}
+
+/** 502 - the WhatsApp Cloud API / Graph API rejected or failed a request. */
+export class MetaApiError extends AppError {
+  public readonly httpStatus?: number;
+  public readonly metaCode?: number;
+  public readonly metaSubcode?: number;
+  public readonly fbtraceId?: string;
+
+  constructor(message: string = "WhatsApp Cloud API request failed", options: MetaApiErrorOptions = {}) {
+    super(message, 502, "META_API_ERROR", {
+      httpStatus: options.httpStatus,
+      metaCode: options.metaCode,
+      metaSubcode: options.metaSubcode,
+      fbtraceId: options.fbtraceId,
+    });
+    this.httpStatus = options.httpStatus;
+    this.metaCode = options.metaCode;
+    this.metaSubcode = options.metaSubcode;
+    this.fbtraceId = options.fbtraceId;
+  }
+}
+
+/** Type guard usable in route-level catch blocks. */
+export function isAppError(error: unknown): error is AppError {
+  return error instanceof AppError;
+}
+
+========================================
+FILE: src/server/dto.ts
+========================================
+
+import type { Types } from "mongoose";
+import type { ConversationDTO, MessageDTO } from "@/types/api";
+import type { IConversation } from "@/server/models/Conversation";
+import type { IMessage } from "@/server/models/Message";
+import { isWindowOpen } from "@/server/window";
+
+/** Accepts both hydrated Mongoose documents and `.lean()` results. */
+type ConversationSource = IConversation & { _id: Types.ObjectId };
+type MessageSource = IMessage & { _id: Types.ObjectId };
+
+function toIso(value: Date | null | undefined): string | null {
+  if (!value) {
+    return null;
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+/**
+ * Explicit field-by-field mapping (no spreading) so internal fields such as
+ * `__v` or any future server-only column can never leak to the client.
+ */
+export function toConversationDTO(conversation: ConversationSource, now: Date = new Date()): ConversationDTO {
+  return {
+    id: String(conversation._id),
+    waId: conversation.waId,
+    customerName: conversation.customerName,
+    customerPhone: conversation.customerPhone,
+    lastMessageText: conversation.lastMessageText ?? "",
+    lastMessageAt: toIso(conversation.lastMessageAt),
+    unreadCount: conversation.unreadCount ?? 0,
+    status: conversation.status,
+    assignedTo: conversation.assignedTo ?? null,
+    windowExpiresAt: toIso(conversation.windowExpiresAt),
+    isWindowOpen: isWindowOpen(conversation.windowExpiresAt ?? null, now),
+  };
+}
+
+export function toMessageDTO(message: MessageSource): MessageDTO {
+  return {
+    id: String(message._id),
+    waMessageId: message.waMessageId,
+    conversationId: String(message.conversationId),
+    from: message.from,
+    to: message.to,
+    type: message.type,
+    body: message.body ?? "",
+    direction: message.direction,
+    status: message.status,
+    errorCode: message.errorCode ?? null,
+    errorMessage: message.errorMessage ?? null,
+    timestamp: toIso(message.timestamp) ?? new Date(0).toISOString(),
+  };
+}
+
+export function toConversationDTOs(conversations: ConversationSource[], now: Date = new Date()): ConversationDTO[] {
+  return conversations.map((conversation) => toConversationDTO(conversation, now));
+}
+
+export function toMessageDTOs(messages: MessageSource[]): MessageDTO[] {
+  return messages.map((message) => toMessageDTO(message));
+}
+
+========================================
+FILE: src/server/realtime.ts
+========================================
+
+import type { RealtimeEnvelope } from "@/types/realtime";
+
+const EMIT_TIMEOUT_MS = 1500;
+
+/**
+ * Tells the Socket.IO server to broadcast an event to every connected agent.
+ *
+ * Never throws: if realtime is not configured or the socket server is down, the API request that
+ * triggered it must still succeed (the UI falls back to polling). Returns true when the event was accepted.
+ */
+export async function emitRealtime(envelope: RealtimeEnvelope): Promise<boolean> {
+  const baseUrl = process.env.SOCKET_INTERNAL_URL;
+  const secret = process.env.SOCKET_INTERNAL_SECRET;
+  if (!baseUrl || !secret) {
+    return false;
+  }
+
+  try {
+    const response = await fetch(`${baseUrl.replace(/\/+$/, "")}/internal/emit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-internal-secret": secret },
+      body: JSON.stringify(envelope),
+      cache: "no-store",
+      signal: AbortSignal.timeout(EMIT_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      console.warn(`[realtime] socket server rejected ${envelope.event} (HTTP ${response.status})`);
+      return false;
+    }
+    return true;
+  } catch (error) {
+    console.warn(
+      `[realtime] could not reach the socket server for ${envelope.event}:`,
+      error instanceof Error ? error.message : error
+    );
+    return false;
+  }
+}
+
+========================================
+FILE: src/types/realtime.ts
+========================================
+
+import type { ConversationDTO, MessageDTO } from "@/types/api";
+
+/** Event names shared by the API routes, the Socket.IO server and the browser. */
+export const REALTIME_EVENTS = {
+  messageNew: "message:new",
+  messageStatus: "message:status",
+  conversationUpdated: "conversation:updated",
+} as const;
+
+export type RealtimeEventName = (typeof REALTIME_EVENTS)[keyof typeof REALTIME_EVENTS];
+
+/** A message was stored (inbound customer message or outbound reply). Includes the updated conversation for the inbox. */
+export interface MessageNewPayload {
+  conversationId: string;
+  message: MessageDTO;
+  conversation: ConversationDTO;
+}
+
+/** A delivery receipt changed an outbound message's status (sent, delivered, read, failed). */
+export interface MessageStatusPayload {
+  conversationId: string;
+  message: MessageDTO;
+}
+
+/** A conversation changed without a new message (for example, it was marked as read). */
+export interface ConversationUpdatedPayload {
+  conversation: ConversationDTO;
+}
+
+/** What API routes hand to the Socket.IO server, which relays `payload` to every connected agent as `event`. */
+export type RealtimeEnvelope =
+  | { event: typeof REALTIME_EVENTS.messageNew; payload: MessageNewPayload }
+  | { event: typeof REALTIME_EVENTS.messageStatus; payload: MessageStatusPayload }
+  | { event: typeof REALTIME_EVENTS.conversationUpdated; payload: ConversationUpdatedPayload };
+
+/** Response data of GET /api/auth/socket-token. */
+export interface SocketTokenResponse {
+  token: string;
+}
+
+========================================
+FILE: src/types/api.ts
+========================================
+
+/**
+ * API contract types shared between the Next.js frontend and backend.
+ * All dates are serialized as ISO-8601 strings over the wire.
+ */
+
+export type ConversationStatus = "open" | "resolved" | "pending";
+
+export type MessageType = "text" | "template" | "image";
+
+export type MessageDirection = "inbound" | "outbound";
+
+export type MessageStatus = "pending" | "sent" | "delivered" | "read" | "failed";
+
+/** Client-safe representation of a conversation (a single WhatsApp customer thread). */
+export interface ConversationDTO {
+  id: string;
+  waId: string;
+  customerName: string;
+  customerPhone: string;
+  lastMessageText: string;
+  /** ISO-8601 timestamp of the most recent message, or null if none yet. */
+  lastMessageAt: string | null;
+  unreadCount: number;
+  status: ConversationStatus;
+  /** Agent ID/name the conversation is assigned to, or null if unassigned. */
+  assignedTo: string | null;
+  /** ISO-8601 timestamp when the 24h customer service window closes, or null if never opened. */
+  windowExpiresAt: string | null;
+  /** Server-computed: true while free-form replies are still allowed. */
+  isWindowOpen: boolean;
+}
+
+/** Client-safe representation of a single message. */
+export interface MessageDTO {
+  id: string;
+  waMessageId: string;
+  conversationId: string;
+  from: string;
+  to: string;
+  type: MessageType;
+  body: string;
+  direction: MessageDirection;
+  status: MessageStatus;
+  errorCode: number | null;
+  errorMessage: string | null;
+  /** ISO-8601 timestamp. */
+  timestamp: string;
+}
+
+/** Authenticated support agent. */
+export interface AgentDTO {
+  id: string;
+  name: string;
+  email: string;
+}
+
+export interface ApiErrorBody {
+  code: string;
+  message: string;
+  details?: unknown;
+}
+
+export interface ApiSuccess<T> {
+  ok: true;
+  data: T;
+}
+
+export interface ApiFailure {
+  ok: false;
+  error: ApiErrorBody;
+}
+
+/** Discriminated union returned by every JSON API route. */
+export type ApiResponse<T> = ApiSuccess<T> | ApiFailure;
+
+/** Paginated list wrapper (cursor-based, newest-first by default). */
+export interface PaginatedResult<T> {
+  items: T[];
+  /** Opaque cursor for the next page, or null when there are no more results. */
+  nextCursor: string | null;
+}
+
+/** Body for POST /api/messages/send. */
+export interface SendMessageRequest {
+  conversationId: string;
+  text: string;
+}
+
+========================================
+FILE: src/lib/apiClient.ts
+========================================
+
+import type {
+  AgentDTO,
+  ApiResponse,
+  ConversationDTO,
+  ConversationStatus,
+  MessageDTO,
+  PaginatedResult,
+  SendMessageRequest,
+} from "@/types/api";
+
+/** Thrown for every failed API call, with the server's error code when there is one. */
+export class ApiClientError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details?: unknown;
+
+  constructor(message: string, status: number, code: string, details?: unknown) {
+    super(message);
+    Object.setPrototypeOf(this, ApiClientError.prototype);
+    this.name = "ApiClientError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export function isApiClientError(error: unknown): error is ApiClientError {
+  return error instanceof ApiClientError;
+}
+
+/** True when the session is missing or expired, so the UI should show the login screen. */
+export function isUnauthorizedError(error: unknown): boolean {
+  return isApiClientError(error) && error.status === 401;
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  headers.set("Accept", "application/json");
+  if (init.body !== undefined && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...init,
+      headers,
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+  } catch {
+    throw new ApiClientError("Cannot reach the server. Check your connection and try again.", 0, "NETWORK_ERROR");
+  }
+
+  let body: ApiResponse<T> | null = null;
+  try {
+    body = (await response.json()) as ApiResponse<T>;
+  } catch {
+    body = null;
+  }
+
+  if (!body || typeof body !== "object" || !("ok" in body)) {
+    throw new ApiClientError(`Unexpected server response (${response.status})`, response.status, "BAD_RESPONSE");
+  }
+  if (!body.ok) {
+    throw new ApiClientError(body.error.message, response.status, body.error.code, body.error.details);
+  }
+  return body.data;
+}
+
+function buildQuery(params: Record<string, string | number | boolean | undefined | null>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === "") {
+      continue;
+    }
+    search.set(key, String(value));
+  }
+  const query = search.toString();
+  return query ? `?${query}` : "";
+}
+
+/* ----------------------------------- Auth ----------------------------------- */
+
+export function login(email: string, password: string): Promise<AgentDTO> {
+  return request<AgentDTO>("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ email, password }),
+  });
+}
+
+export function logout(): Promise<null> {
+  return request<null>("/api/auth/logout", { method: "POST" });
+}
+
+/** Returns the logged-in agent, or null when there is no valid session (instead of throwing a 401). */
+export async function getCurrentAgent(): Promise<AgentDTO | null> {
+  try {
+    return await request<AgentDTO>("/api/auth/me");
+  } catch (error) {
+    if (isUnauthorizedError(error)) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/* ------------------------------- Conversations ------------------------------- */
+
+export interface ListConversationsParams {
+  status?: "active" | "all" | ConversationStatus;
+  assignedTo?: "me" | "unassigned" | string;
+  unread?: boolean;
+  search?: string;
+  sort?: "recent" | "unread" | "oldest";
+  limit?: number;
+}
+
+export function listConversations(params: ListConversationsParams = {}): Promise<ConversationDTO[]> {
+  return request<ConversationDTO[]>(
+    `/api/conversations${buildQuery({
+      status: params.status,
+      assignedTo: params.assignedTo,
+      unread: params.unread ? true : undefined,
+      search: params.search?.trim(),
+      sort: params.sort,
+      limit: params.limit,
+    })}`
+  );
+}
+
+export interface GetMessagesParams {
+  limit?: number;
+  /** `nextCursor` from the previous page, to load older messages. */
+  cursor?: string | null;
+}
+
+/** Newest-first page of messages. Reverse the items for display. */
+export function getMessages(
+  conversationId: string,
+  params: GetMessagesParams = {}
+): Promise<PaginatedResult<MessageDTO>> {
+  return request<PaginatedResult<MessageDTO>>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/messages${buildQuery({
+      limit: params.limit,
+      cursor: params.cursor,
+    })}`
+  );
+}
+
+export function markConversationRead(conversationId: string): Promise<ConversationDTO> {
+  return request<ConversationDTO>(`/api/conversations/${encodeURIComponent(conversationId)}/read`, {
+    method: "POST",
+  });
+}
+
+/* --------------------------------- Messages --------------------------------- */
+
+export function sendMessage(payload: SendMessageRequest): Promise<MessageDTO> {
+  return request<MessageDTO>("/api/messages/send", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+========================================
+FILE: src/server/models/Message.ts
+========================================
+
+import mongoose, { Schema, type HydratedDocument, type Model, type Types } from "mongoose";
+import type { MessageDirection, MessageStatus, MessageType } from "@/types/api";
+
+export interface IMessage {
+  /** WhatsApp message ID (wamid.…); mock mode uses `wamid.mock_<timestamp>`. */
+  waMessageId: string;
+  conversationId: Types.ObjectId;
+  from: string;
+  to: string;
+  type: MessageType;
+  body: string;
+  direction: MessageDirection;
+  status: MessageStatus;
+  errorCode: number | null;
+  errorMessage: string | null;
+  /** When the message was sent/received (from Meta's timestamp for inbound). */
+  timestamp: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export type MessageDocument = HydratedDocument<IMessage>;
+
+const messageSchema = new Schema<IMessage>(
+  {
+    waMessageId: { type: String, required: true, unique: true, index: true, trim: true },
+    conversationId: {
+      type: Schema.Types.ObjectId,
+      ref: "Conversation",
+      required: true,
+      index: true,
+    },
+    from: { type: String, required: true, trim: true },
+    to: { type: String, required: true, trim: true },
+    type: {
+      type: String,
+      enum: ["text", "template", "image"],
+      default: "text",
+      required: true,
+    },
+    body: { type: String, default: "" },
+    direction: {
+      type: String,
+      enum: ["inbound", "outbound"],
+      required: true,
+    },
+    status: {
+      type: String,
+      enum: ["pending", "sent", "delivered", "read", "failed"],
+      default: "pending",
+      required: true,
+    },
+    errorCode: { type: Number, default: null },
+    errorMessage: { type: String, default: null },
+    timestamp: { type: Date, required: true, default: () => new Date() },
+  },
+  { timestamps: true }
+);
+
+// Paginated history for a conversation, newest first.
+messageSchema.index({ conversationId: 1, timestamp: -1 });
+
+export const Message: Model<IMessage> =
+  (mongoose.models.Message as Model<IMessage> | undefined) ??
+  mongoose.model<IMessage>("Message", messageSchema);
+
+export default Message;
+
+========================================
+FILE: src/server/models/Conversation.ts
+========================================
+
+import mongoose, { Schema, type HydratedDocument, type Model } from "mongoose";
+import type { ConversationStatus } from "@/types/api";
+
+export interface IConversation {
+  /** Customer's WhatsApp ID (phone number without "+"). */
+  waId: string;
+  customerName: string;
+  /** Customer phone in display/E.164 form, e.g. "+919876543210". */
+  customerPhone: string;
+  lastMessageText: string;
+  lastMessageAt: Date | null;
+  unreadCount: number;
+  status: ConversationStatus;
+  /** Agent ID/name the conversation is assigned to. */
+  assignedTo: string | null;
+  /** When the 24h customer service window closes (last inbound + 24h). */
+  windowExpiresAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export type ConversationDocument = HydratedDocument<IConversation>;
+
+const conversationSchema = new Schema<IConversation>(
+  {
+    waId: { type: String, required: true, unique: true, index: true, trim: true },
+    customerName: { type: String, required: true, trim: true, default: "Unknown" },
+    customerPhone: { type: String, required: true, trim: true },
+    lastMessageText: { type: String, default: "" },
+    lastMessageAt: { type: Date, default: null },
+    unreadCount: { type: Number, default: 0, min: 0 },
+    status: {
+      type: String,
+      enum: ["open", "resolved", "pending"],
+      default: "open",
+      required: true,
+    },
+    assignedTo: { type: String, default: null },
+    windowExpiresAt: { type: Date, default: null },
+  },
+  { timestamps: true }
+);
+
+// Inbox listing: filter by status, newest activity first.
+conversationSchema.index({ status: 1, lastMessageAt: -1 });
+// Agent-specific queues.
+conversationSchema.index({ assignedTo: 1, lastMessageAt: -1 });
+
+export const Conversation: Model<IConversation> =
+  (mongoose.models.Conversation as Model<IConversation> | undefined) ??
+  mongoose.model<IConversation>("Conversation", conversationSchema);
+
+export default Conversation;
+
+========================================
+FILE: src/components/ConversationList.tsx
+========================================
+
+"use client";
+
+import type { ConversationDTO } from "@/types/api";
+import {
+  avatarTone,
+  cn,
+  formatListTimestamp,
+  formatUnread,
+  getDisplayName,
+  getInitials,
+} from "@/lib/format";
+
+export type InboxFilter = "active" | "unread" | "resolved";
+
+const FILTERS: ReadonlyArray<{ id: InboxFilter; label: string }> = [
+  { id: "active", label: "Active" },
+  { id: "unread", label: "Unread" },
+  { id: "resolved", label: "Resolved" },
+];
+
+const AVATAR_SIZES = {
+  sm: "h-8 w-8 text-xs",
+  md: "h-11 w-11 text-sm",
+  lg: "h-12 w-12 text-base",
+} as const;
+
+/** Round initials avatar with a stable colour per customer. Reused by the chat header. */
+export function Avatar({
+  name,
+  seed,
+  size = "md",
+  className,
+}: {
+  name: string;
+  seed: string;
+  size?: keyof typeof AVATAR_SIZES;
+  className?: string;
+}) {
+  return (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center justify-center rounded-full font-semibold",
+        AVATAR_SIZES[size],
+        avatarTone(seed),
+        className
+      )}
+      aria-hidden="true"
+    >
+      {getInitials(name)}
+    </span>
+  );
+}
+
+function SearchIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="h-[18px] w-[18px]" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="11" cy="11" r="7" />
+      <path d="m20 20-3.5-3.5" />
+    </svg>
+  );
+}
+
+function CloseIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" aria-hidden="true">
+      <path d="M6 6l12 12M18 6 6 18" />
+    </svg>
+  );
+}
+
+function InboxIllustration() {
+  return (
+    <div className="relative mb-4 h-16 w-20" aria-hidden="true">
+      <div className="absolute left-0 top-1 h-10 w-14 rounded-xl rounded-bl-sm bg-slate-100" />
+      <div className="absolute bottom-0 right-0 h-10 w-14 rounded-xl rounded-br-sm bg-brand-100" />
+    </div>
+  );
+}
+
+function RowSkeleton() {
+  return (
+    <div className="flex items-center gap-3 px-4 py-3">
+      <div className="skeleton h-11 w-11 shrink-0 rounded-full" />
+      <div className="min-w-0 flex-1 space-y-2">
+        <div className="skeleton h-3.5 w-1/2" />
+        <div className="skeleton h-3 w-4/5" />
+      </div>
+    </div>
+  );
+}
+
+function EmptyState({ filter, search }: { filter: InboxFilter; search: string }) {
+  const query = search.trim();
+
+  let title = "No conversations yet";
+  let hint: React.ReactNode = (
+    <>
+      Customer chats will show up here. Send a test message with{" "}
+      <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-700">
+        npx tsx scripts/simulate.ts --once
+      </code>
+    </>
+  );
+
+  if (query) {
+    title = "No matches";
+    hint = <>Nothing found for &ldquo;{query}&rdquo;. Try a name or phone number.</>;
+  } else if (filter === "unread") {
+    title = "You're all caught up";
+    hint = "No unread conversations right now.";
+  } else if (filter === "resolved") {
+    title = "Nothing resolved yet";
+    hint = "Resolved conversations will be listed here.";
+  }
+
+  return (
+    <div className="flex flex-col items-center px-8 py-16 text-center animate-fade-up">
+      <InboxIllustration />
+      <p className="text-sm font-semibold text-slate-800">{title}</p>
+      <p className="mt-1.5 text-sm leading-relaxed text-slate-500">{hint}</p>
+    </div>
+  );
+}
+
+function ConversationRow({
+  conversation,
+  selected,
+  onSelect,
+}: {
+  conversation: ConversationDTO;
+  selected: boolean;
+  onSelect: (conversation: ConversationDTO) => void;
+}) {
+  const name = getDisplayName(conversation.customerName, conversation.customerPhone);
+  const unread = conversation.unreadCount > 0;
+  const showPending = conversation.status === "pending";
+  const showClosed = !conversation.isWindowOpen;
+
+  return (
+    <li>
+      <button
+        type="button"
+        onClick={() => onSelect(conversation)}
+        aria-current={selected ? "true" : undefined}
+        className={cn(
+          "relative flex w-full items-center gap-3 px-4 py-3 text-left transition-colors focus-visible:ring-inset focus-visible:ring-offset-0",
+          selected ? "bg-brand-50" : "hover:bg-slate-50"
+        )}
+      >
+        {selected && <span className="absolute inset-y-2 left-0 w-1 rounded-r-full bg-brand-gradient" />}
+
+        <Avatar name={name} seed={conversation.waId} />
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-baseline justify-between gap-2">
+            <span
+              className={cn("truncate text-sm", unread ? "font-semibold text-slate-900" : "font-medium text-slate-800")}
+            >
+              {name}
+            </span>
+            <span className={cn("shrink-0 text-xs", unread ? "font-semibold text-brand-700" : "text-slate-400")}>
+              {formatListTimestamp(conversation.lastMessageAt)}
+            </span>
+          </div>
+
+          <div className="mt-0.5 flex items-center justify-between gap-2">
+            <p className={cn("truncate text-sm", unread ? "text-slate-700" : "text-slate-500")}>
+              {conversation.lastMessageText || "No messages yet"}
+            </p>
+            {unread && (
+              <span
+                className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-brand-gradient px-1.5 text-[11px] font-semibold text-white shadow-sm animate-pop-in"
+                aria-label={`${conversation.unreadCount} unread`}
+              >
+                {formatUnread(conversation.unreadCount)}
+              </span>
+            )}
+          </div>
+
+          {(showPending || showClosed) && (
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {showPending && (
+                <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700">
+                  Pending
+                </span>
+              )}
+              {showClosed && (
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Window closed
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      </button>
+    </li>
+  );
+}
+
+interface ConversationListProps {
+  conversations: ConversationDTO[];
+  selectedId: string | null;
+  loading: boolean;
+  error: string | null;
+  filter: InboxFilter;
+  search: string;
+  onFilterChange: (filter: InboxFilter) => void;
+  onSearchChange: (value: string) => void;
+  onSelect: (conversation: ConversationDTO) => void;
+  onRetry: () => void;
+}
+
+export default function ConversationList({
+  conversations,
+  selectedId,
+  loading,
+  error,
+  filter,
+  search,
+  onFilterChange,
+  onSearchChange,
+  onSelect,
+  onRetry,
+}: ConversationListProps) {
+  const totalUnread = conversations.reduce((sum, conversation) => sum + conversation.unreadCount, 0);
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="shrink-0 border-b border-slate-100 px-4 pb-3 pt-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-lg font-semibold tracking-tight text-slate-900">Inbox</h2>
+          {totalUnread > 0 && !loading && (
+            <span className="rounded-full bg-brand-50 px-2.5 py-1 text-xs font-semibold text-brand-700 animate-pop-in">
+              {formatUnread(totalUnread)} unread
+            </span>
+          )}
+        </div>
+
+        <div className="relative mt-3">
+          <span className="pointer-events-none absolute inset-y-0 left-3.5 flex items-center text-slate-400">
+            <SearchIcon />
+          </span>
+          <input
+            type="search"
+            value={search}
+            onChange={(event) => onSearchChange(event.target.value)}
+            placeholder="Search name or number"
+            aria-label="Search conversations"
+            className="block w-full rounded-xl border border-transparent bg-slate-100 py-2.5 pl-10 pr-9 text-sm text-slate-900 transition placeholder:text-slate-400 focus:border-brand-500 focus:bg-white focus:outline-none focus:ring-4 focus:ring-brand-500/15 focus-visible:ring-offset-0 [&::-webkit-search-cancel-button]:hidden"
+          />
+          {search !== "" && (
+            <button
+              type="button"
+              onClick={() => onSearchChange("")}
+              className="absolute inset-y-0 right-2 my-auto flex h-6 w-6 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-200 hover:text-slate-600"
+              aria-label="Clear search"
+            >
+              <CloseIcon />
+            </button>
+          )}
+        </div>
+
+        <div role="tablist" aria-label="Inbox filter" className="mt-3 flex gap-1 rounded-xl bg-slate-100 p-1">
+          {FILTERS.map((item) => {
+            const active = item.id === filter;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => onFilterChange(item.id)}
+                className={cn(
+                  "flex-1 rounded-lg px-3 py-1.5 text-sm font-medium transition focus-visible:ring-offset-0",
+                  active ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"
+                )}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="mx-4 mt-3 flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-700 animate-pop-in"
+        >
+          <span className="min-w-0">{error}</span>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="shrink-0 rounded-lg bg-white px-2.5 py-1 text-xs font-semibold text-rose-700 shadow-sm transition hover:bg-rose-100"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
+        {loading ? (
+          <div aria-busy="true" aria-label="Loading conversations">
+            {Array.from({ length: 7 }, (_, index) => (
+              <RowSkeleton key={index} />
+            ))}
+          </div>
+        ) : conversations.length === 0 ? (
+          error ? null : <EmptyState filter={filter} search={search} />
+        ) : (
+          <ul className="divide-y divide-slate-100">
+            {conversations.map((conversation) => (
+              <ConversationRow
+                key={conversation.id}
+                conversation={conversation}
+                selected={conversation.id === selectedId}
+                onSelect={onSelect}
+              />
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
+
+========================================
+FILE: src/components/Composer.tsx
+========================================
+
+"use client";
+
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import type { ConversationDTO, MessageDTO } from "@/types/api";
+import { isApiClientError, isUnauthorizedError, sendMessage } from "@/lib/apiClient";
+import { cn, formatWindowRemaining } from "@/lib/format";
+
+const MAX_LENGTH = 4096;
+const COUNTER_THRESHOLD = 3500;
+const MAX_TEXTAREA_HEIGHT = 160;
+
+const QUICK_REPLIES = [
+  "Thanks for reaching out! 👋",
+  "Let me check that for you.",
+  "Is there anything else I can help with?",
+] as const;
+
+/** Unsent text per conversation, so switching chats does not lose a draft. */
+const drafts = new Map<string, string>();
+
+function useNow(intervalMs: number): Date {
+  const [now, setNow] = useState<Date>(() => new Date());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(new Date()), intervalMs);
+    return () => window.clearInterval(timer);
+  }, [intervalMs]);
+  return now;
+}
+
+function SendIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="h-[18px] w-[18px]" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M22 2 11 13" />
+      <path d="M22 2 15 22l-4-9-9-4 20-7Z" />
+    </svg>
+  );
+}
+
+function LockIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="4" y="11" width="16" height="10" rx="2.5" />
+      <path d="M8 11V8a4 4 0 0 1 8 0v3" />
+    </svg>
+  );
+}
+
+function Spinner() {
+  return (
+    <svg className="h-[18px] w-[18px] animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+      <path className="opacity-90" fill="currentColor" d="M4 12a8 8 0 0 1 8-8v4a4 4 0 0 0-4 4H4Z" />
+    </svg>
+  );
+}
+
+interface ComposerProps {
+  conversation: ConversationDTO;
+  /** Called with the saved message after a successful send. */
+  onSent: (message: MessageDTO) => void;
+  onSessionExpired: () => void;
+  /** Called when the server says the 24h window has closed, so the UI can refresh the conversation. */
+  onWindowClosed: () => void;
+}
+
+export default function Composer({ conversation, onSent, onSessionExpired, onWindowClosed }: ComposerProps) {
+  const conversationId = conversation.id;
+
+  const [text, setText] = useState<string>(() => drafts.get(conversationId) ?? "");
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const sendingRef = useRef(false);
+
+  const now = useNow(30_000);
+  const windowOpen = formatWindowRemaining(conversation.windowExpiresAt, now).open;
+
+  // Grow with the content, up to a cap.
+  useLayoutEffect(() => {
+    const element = textareaRef.current;
+    if (!element) {
+      return;
+    }
+    element.style.height = "auto";
+    element.style.height = `${Math.min(element.scrollHeight, MAX_TEXTAREA_HEIGHT)}px`;
+  }, [text, windowOpen]);
+
+  // Focus on desktop only, so phones do not pop the keyboard just by opening a chat.
+  useEffect(() => {
+    if (windowOpen && window.matchMedia("(min-width: 768px)").matches) {
+      textareaRef.current?.focus();
+    }
+  }, [windowOpen]);
+
+  const updateText = useCallback(
+    (value: string): void => {
+      setText(value);
+      if (value === "") {
+        drafts.delete(conversationId);
+      } else {
+        drafts.set(conversationId, value);
+      }
+      setError((current) => (current === null ? current : null));
+    },
+    [conversationId]
+  );
+
+  const submit = useCallback(async (): Promise<void> => {
+    const body = text.trim();
+    if (body === "" || sendingRef.current || !windowOpen) {
+      return;
+    }
+
+    sendingRef.current = true;
+    setSending(true);
+    setError(null);
+
+    try {
+      const message = await sendMessage({ conversationId, text: body });
+      drafts.delete(conversationId);
+      setText("");
+      onSent(message);
+    } catch (caught) {
+      if (isUnauthorizedError(caught)) {
+        onSessionExpired();
+        return;
+      }
+      if (isApiClientError(caught) && caught.code === "WINDOW_CLOSED") {
+        onWindowClosed();
+      }
+      setError(isApiClientError(caught) ? caught.message : "Message could not be sent. Please try again.");
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+      textareaRef.current?.focus();
+    }
+  }, [text, windowOpen, conversationId, onSent, onSessionExpired, onWindowClosed]);
+
+  function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      void submit();
+    }
+  }
+
+  if (!windowOpen) {
+    return (
+      <div className="glass shrink-0 border-t border-slate-200/70 px-3 py-4 sm:px-4">
+        <div className="mx-auto flex max-w-3xl items-start gap-3 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+          <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-slate-200 text-slate-500">
+            <LockIcon />
+          </span>
+          <div className="min-w-0 text-sm">
+            <p className="font-semibold text-slate-700">24-hour window closed</p>
+            <p className="mt-0.5 text-slate-500">
+              WhatsApp only allows free-form replies within 24 hours of the customer&apos;s last message. You can reply
+              again as soon as they write to you.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const canSend = !sending && text.trim() !== "";
+  const showCounter = text.length > COUNTER_THRESHOLD;
+
+  return (
+    <div className="glass shrink-0 border-t border-slate-200/70 px-3 pb-3 pt-2.5 sm:px-4">
+      <div className="mx-auto max-w-3xl">
+        {error && (
+          <div
+            role="alert"
+            className="mb-2 flex items-start justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-sm text-rose-700 animate-pop-in"
+          >
+            <span className="min-w-0">{error}</span>
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              className="shrink-0 text-xs font-semibold text-rose-700 underline-offset-2 hover:underline"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {text === "" && (
+          <div className="mb-2 flex gap-2 overflow-x-auto pb-0.5 scroll-thin" aria-label="Quick replies">
+            {QUICK_REPLIES.map((reply) => (
+              <button
+                key={reply}
+                type="button"
+                onClick={() => {
+                  updateText(reply);
+                  textareaRef.current?.focus();
+                }}
+                className="shrink-0 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 shadow-sm transition hover:border-brand-300 hover:bg-brand-50 hover:text-brand-700"
+              >
+                {reply}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="flex items-end gap-2 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-sm transition focus-within:border-brand-500 focus-within:ring-4 focus-within:ring-brand-500/15">
+          <textarea
+            ref={textareaRef}
+            value={text}
+            onChange={(event) => updateText(event.target.value)}
+            onKeyDown={handleKeyDown}
+            readOnly={sending}
+            rows={1}
+            maxLength={MAX_LENGTH}
+            enterKeyHint="send"
+            placeholder="Type a reply…"
+            aria-label="Message"
+            className="scroll-thin max-h-40 min-h-[40px] flex-1 resize-none bg-transparent px-3 py-2 text-[15px] leading-snug text-slate-900 placeholder:text-slate-400 focus:outline-none focus-visible:ring-0 focus-visible:ring-offset-0"
+          />
+          <button
+            type="button"
+            onClick={() => void submit()}
+            disabled={!canSend}
+            aria-label="Send message"
+            className={cn(
+              "flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-white transition active:scale-95",
+              canSend ? "bg-brand-gradient shadow-glow hover:brightness-110" : "cursor-not-allowed bg-slate-200 text-slate-400"
+            )}
+          >
+            {sending ? <Spinner /> : <SendIcon />}
+          </button>
+        </div>
+
+        <div className="mt-1.5 flex items-center justify-between px-1 text-[11px] text-slate-400">
+          <span className="hidden sm:inline">Enter to send · Shift+Enter for a new line</span>
+          {showCounter && (
+            <span className={cn("ml-auto tabular-nums", text.length >= MAX_LENGTH ? "font-semibold text-rose-600" : "")}>
+              {text.length} / {MAX_LENGTH}
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+========================================
+FILE: src/app/page.tsx
+========================================
+
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { AgentDTO, ConversationDTO, MessageDTO } from "@/types/api";
+import {
+  getCurrentAgent,
+  isApiClientError,
+  isUnauthorizedError,
+  listConversations,
+  logout,
+  markConversationRead,
+  type ListConversationsParams,
+} from "@/lib/apiClient";
+import { avatarTone, cn, getInitials } from "@/lib/format";
+import LoginForm, { LogoMark } from "@/components/LoginForm";
+import ConversationList, { type InboxFilter } from "@/components/ConversationList";
+import ChatThread from "@/components/ChatThread";
+import Composer from "@/components/Composer";
+
+const POLL_INTERVAL_MS = 4000;
+const SEARCH_DEBOUNCE_MS = 300;
+
+type BootState = { phase: "loading" } | { phase: "error"; message: string } | { phase: "ready" };
+
+function toListParams(filter: InboxFilter, search: string): ListConversationsParams {
+  return {
+    status: filter === "resolved" ? "resolved" : "active",
+    unread: filter === "unread",
+    search,
+    sort: "recent",
+    limit: 100,
+  };
+}
+
+function byRecentActivity(a: ConversationDTO, b: ConversationDTO): number {
+  const timeA = a.lastMessageAt ? Date.parse(a.lastMessageAt) : 0;
+  const timeB = b.lastMessageAt ? Date.parse(b.lastMessageAt) : 0;
+  return timeB - timeA;
+}
+
+function TopBar({ agent, onLogout, loggingOut }: { agent: AgentDTO; onLogout: () => void; loggingOut: boolean }) {
+  return (
+    <header className="glass z-10 flex h-16 shrink-0 items-center justify-between border-b border-slate-200/70 px-4 sm:px-6">
+      <div className="flex items-center gap-3">
+        <LogoMark className="h-9 w-9" />
+        <span className="text-lg font-semibold tracking-tight text-slate-900">Threadly</span>
+      </div>
+
+      <div className="flex items-center gap-3">
+        <div className="hidden text-right sm:block">
+          <p className="text-sm font-medium leading-tight text-slate-800">{agent.name}</p>
+          <p className="text-xs text-slate-500">{agent.email}</p>
+        </div>
+        <span
+          className={cn(
+            "inline-flex h-9 w-9 items-center justify-center rounded-full text-sm font-semibold",
+            avatarTone(agent.id)
+          )}
+          aria-hidden="true"
+        >
+          {getInitials(agent.name)}
+        </span>
+        <button
+          type="button"
+          onClick={onLogout}
+          disabled={loggingOut}
+          className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-medium text-slate-600 shadow-sm transition hover:bg-slate-50 hover:text-slate-900 disabled:opacity-60"
+        >
+          {loggingOut ? "Signing out…" : "Sign out"}
+        </button>
+      </div>
+    </header>
+  );
+}
+
+function EmptyChatState() {
+  return (
+    <div className="flex max-w-sm flex-col items-center px-6 text-center animate-fade-up">
+      <div className="relative mb-6 h-24 w-28">
+        <div className="absolute left-0 top-2 h-14 w-20 rounded-2xl rounded-bl-md bg-white shadow-soft" />
+        <div className="absolute bottom-0 right-0 h-14 w-20 rounded-2xl rounded-br-md bg-brand-gradient shadow-glow" />
+      </div>
+      <h2 className="text-xl font-semibold text-slate-800">Select a conversation</h2>
+      <p className="mt-2 text-sm text-slate-500">
+        Pick a customer from the inbox to read the chat and reply. New messages show up here as they arrive.
+      </p>
+    </div>
+  );
+}
+
+function Dashboard({
+  agent,
+  onLogout,
+  onSessionExpired,
+}: {
+  agent: AgentDTO;
+  onLogout: () => Promise<void>;
+  onSessionExpired: () => void;
+}) {
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [filter, setFilter] = useState<InboxFilter>("active");
+  const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [conversations, setConversations] = useState<ConversationDTO[]>([]);
+  const [listLoading, setListLoading] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
+  const [selected, setSelected] = useState<ConversationDTO | null>(null);
+  const requestCounter = useRef(0);
+  const selectedIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    selectedIdRef.current = selected?.id ?? null;
+  }, [selected]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(search), SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  const refreshConversations = useCallback(async (): Promise<void> => {
+    requestCounter.current += 1;
+    const requestId = requestCounter.current;
+    try {
+      const data = await listConversations(toListParams(filter, debouncedSearch));
+      if (requestId !== requestCounter.current) {
+        return;
+      }
+      // The conversation being viewed is read by definition, so never flash a badge on it.
+      const openId = selectedIdRef.current;
+      setConversations(
+        openId && !document.hidden
+          ? data.map((item) => (item.id === openId && item.unreadCount > 0 ? { ...item, unreadCount: 0 } : item))
+          : data
+      );
+      setListError(null);
+    } catch (error) {
+      if (requestId !== requestCounter.current) {
+        return;
+      }
+      if (isUnauthorizedError(error)) {
+        onSessionExpired();
+        return;
+      }
+      setListError(isApiClientError(error) ? error.message : "Could not load conversations.");
+    } finally {
+      if (requestId === requestCounter.current) {
+        setListLoading(false);
+      }
+    }
+  }, [filter, debouncedSearch, onSessionExpired]);
+
+  // Load now, then keep the inbox fresh while the tab is visible.
+  useEffect(() => {
+    void refreshConversations();
+
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        void refreshConversations();
+      }
+    }, POLL_INTERVAL_MS);
+
+    function handleVisibility(): void {
+      if (!document.hidden) {
+        void refreshConversations();
+      }
+    }
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [refreshConversations]);
+
+  // Keep the open conversation's header data (window, status) fresh from each refresh.
+  useEffect(() => {
+    if (!selected) {
+      return;
+    }
+    const fresh = conversations.find((conversation) => conversation.id === selected.id);
+    if (fresh && fresh !== selected) {
+      setSelected(fresh);
+    }
+  }, [conversations, selected]);
+
+  const handleFilterChange = useCallback(
+    (next: InboxFilter): void => {
+      if (next === filter) {
+        return;
+      }
+      setListLoading(true);
+      setFilter(next);
+    },
+    [filter]
+  );
+
+  const handleSelect = useCallback((conversation: ConversationDTO): void => {
+    setSelected({ ...conversation, unreadCount: 0 });
+    if (conversation.unreadCount > 0) {
+      setConversations((previous) =>
+        previous.map((item) => (item.id === conversation.id ? { ...item, unreadCount: 0 } : item))
+      );
+      markConversationRead(conversation.id).catch(() => undefined);
+    }
+  }, []);
+
+  const handleMarkedRead = useCallback((conversationId: string): void => {
+    setConversations((previous) =>
+      previous.map((item) => (item.id === conversationId && item.unreadCount > 0 ? { ...item, unreadCount: 0 } : item))
+    );
+  }, []);
+
+  /** After an agent reply: show it as the inbox preview, move the chat to the top, then confirm with the server. */
+  const handleMessageSent = useCallback(
+    (message: MessageDTO): void => {
+      setConversations((previous) =>
+        previous
+          .map((item) =>
+            item.id === message.conversationId
+              ? { ...item, lastMessageText: message.body, lastMessageAt: message.timestamp }
+              : item
+          )
+          .sort(byRecentActivity)
+      );
+      void refreshConversations();
+    },
+    [refreshConversations]
+  );
+
+  const handleRetry = useCallback((): void => {
+    setListLoading(true);
+    void refreshConversations();
+  }, [refreshConversations]);
+
+  async function handleLogout(): Promise<void> {
+    setLoggingOut(true);
+    try {
+      await onLogout();
+    } finally {
+      setLoggingOut(false);
+    }
+  }
+
+  return (
+    <div className="flex h-dvh flex-col">
+      <TopBar agent={agent} onLogout={handleLogout} loggingOut={loggingOut} />
+
+      <div className="flex min-h-0 flex-1">
+        <aside
+          className={cn(
+            "min-h-0 w-full flex-col border-r border-slate-200/70 bg-white md:flex md:w-[360px] md:shrink-0",
+            selected ? "hidden" : "flex"
+          )}
+        >
+          <ConversationList
+            conversations={conversations}
+            selectedId={selected?.id ?? null}
+            loading={listLoading}
+            error={listError}
+            filter={filter}
+            search={search}
+            onFilterChange={handleFilterChange}
+            onSearchChange={setSearch}
+            onSelect={handleSelect}
+            onRetry={handleRetry}
+          />
+        </aside>
+
+        <section className={cn("chat-wallpaper min-w-0 flex-1 flex-col", selected ? "flex" : "hidden md:flex")}>
+          {selected ? (
+            <ChatThread
+              key={selected.id}
+              conversation={selected}
+              onBack={() => setSelected(null)}
+              onSessionExpired={onSessionExpired}
+              onMarkedRead={handleMarkedRead}
+              footer={({ onMessageSent }) => (
+                <Composer
+                  conversation={selected}
+                  onSent={(message) => {
+                    onMessageSent(message);
+                    handleMessageSent(message);
+                  }}
+                  onSessionExpired={onSessionExpired}
+                  onWindowClosed={() => void refreshConversations()}
+                />
+              )}
+            />
+          ) : (
+            <div className="flex flex-1 items-center justify-center">
+              <EmptyChatState />
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
+
+export default function HomePage() {
+  const [boot, setBoot] = useState<BootState>({ phase: "loading" });
+  const [agent, setAgent] = useState<AgentDTO | null>(null);
+
+  const bootstrap = useCallback(async (): Promise<void> => {
+    setBoot({ phase: "loading" });
+    try {
+      setAgent(await getCurrentAgent());
+      setBoot({ phase: "ready" });
+    } catch (error) {
+      setBoot({
+        phase: "error",
+        message: isApiClientError(error) ? error.message : "Could not start the app.",
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    void bootstrap();
+  }, [bootstrap]);
+
+  const handleLogout = useCallback(async (): Promise<void> => {
+    try {
+      await logout();
+    } finally {
+      setAgent(null);
+    }
+  }, []);
+
+  const handleSessionExpired = useCallback((): void => {
+    setAgent(null);
+  }, []);
+
+  if (boot.phase === "loading") {
+    return (
+      <main className="flex min-h-dvh items-center justify-center">
+        <LogoMark className="h-14 w-14 animate-pulse" />
+      </main>
+    );
+  }
+
+  if (boot.phase === "error") {
+    return (
+      <main className="flex min-h-dvh items-center justify-center px-6">
+        <div className="w-full max-w-sm rounded-2xl bg-white p-8 text-center shadow-soft animate-pop-in">
+          <h1 className="text-lg font-semibold text-slate-900">Can&apos;t reach Threadly</h1>
+          <p className="mt-2 text-sm text-slate-500">{boot.message}</p>
+          <button
+            type="button"
+            onClick={() => void bootstrap()}
+            className="mt-6 w-full rounded-xl bg-brand-gradient px-4 py-2.5 text-sm font-semibold text-white shadow-glow transition hover:brightness-110"
+          >
+            Try again
+          </button>
+        </div>
+      </main>
+    );
+  }
+
+  if (!agent) {
+    return <LoginForm onSuccess={setAgent} />;
+  }
+
+  return <Dashboard agent={agent} onLogout={handleLogout} onSessionExpired={handleSessionExpired} />;
+}
